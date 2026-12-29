@@ -149,6 +149,7 @@ export const mcpService = new McpService(
   sendMessageController,
   chatController,
   groupController,
+  businessController,
 );
 
 logger.info('Module - ON');

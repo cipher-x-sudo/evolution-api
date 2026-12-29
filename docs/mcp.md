@@ -52,6 +52,7 @@ Read tools:
 - `list_messages`
 - `list_groups`
 - `get_group`
+- `list_products`
 
 Write tools:
 
@@ -59,6 +60,10 @@ Write tools:
 - `send_media_message`
 - `send_reaction`
 - `send_poll`
+- `vote_poll`
+- `send_buttons`
+- `send_carousel`
+- `send_product`
 - `set_presence`
 - `create_group`
 - `update_group_participants`

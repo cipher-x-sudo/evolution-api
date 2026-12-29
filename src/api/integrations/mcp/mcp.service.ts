@@ -1,3 +1,4 @@
+import { BusinessController } from '@api/controllers/business.controller';
 import { ChatController } from '@api/controllers/chat.controller';
 import { GroupController } from '@api/controllers/group.controller';
 import { SendMessageController } from '@api/controllers/sendMessage.controller';
@@ -19,6 +20,26 @@ type ToolExtra = { authInfo?: AuthInfo };
 const sha256 = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const safeJson = (value: unknown) => JSON.parse(JSON.stringify(value ?? null));
 
+const httpsUrl = z
+  .string()
+  .url()
+  .max(2048)
+  .regex(/^https:\/\//i, 'must be an https URL');
+const displayText = z.string().min(1).max(100);
+const button = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('reply'), displayText, id: z.string().min(1).max(256) }),
+  z.object({ type: z.literal('url'), displayText, url: httpsUrl }),
+  z.object({ type: z.literal('call'), displayText, phoneNumber: z.string().min(3).max(30) }),
+  z.object({ type: z.literal('copy'), displayText, copyCode: z.string().min(1).max(256) }),
+]);
+
+// The project's HTTP exceptions are plain `{ status, error, message }` objects, not Error instances.
+const describeError = (error: any): { code: string; details?: unknown } => {
+  if (error instanceof Error) return { code: error.message };
+  if (error?.status >= 400 && error.status < 500) return { code: 'request_rejected', details: error.message };
+  return { code: 'operation_failed' };
+};
+
 export class McpService {
   private readonly config = configService.get<Mcp>('MCP');
   private readonly authService: McpAuthService;
@@ -30,6 +51,7 @@ export class McpService {
     private readonly sendMessageController: SendMessageController,
     private readonly chatController: ChatController,
     private readonly groupController: GroupController,
+    private readonly businessController: BusinessController,
   ) {
     this.authService = new McpAuthService(prisma);
   }
@@ -93,7 +115,7 @@ export class McpService {
       {
         instructions:
           'Use list_instances first. Every other tool requires an explicit instanceName. Do not retry a send without reusing the same idempotencyKey.',
-        maxToolInputElements: 200,
+        maxToolInputElements: 300,
       },
     );
     const registerTool = (
@@ -271,10 +293,17 @@ export class McpService {
             idempotencyKey,
             { to, media, mediatype, mimetype, caption, fileName },
             () => {
-              this.validateMedia(media);
+              const file = this.parseMedia(media);
               return this.sendMessageController.sendMedia(
                 { instanceName },
-                { number: to, media, mediatype, mimetype, caption, fileName },
+                {
+                  number: to,
+                  media: file.content,
+                  mediatype,
+                  mimetype: mimetype ?? file.mimetype,
+                  caption,
+                  fileName,
+                },
               );
             },
           ),
@@ -330,6 +359,157 @@ export class McpService {
         this.runTool('send_poll', extra, 'evolution:message', () =>
           this.writeOnce(extra, instanceName, 'send_poll', idempotencyKey, { to, name, values, selectableCount }, () =>
             this.sendMessageController.sendPoll({ instanceName }, { number: to, name, values, selectableCount }),
+          ),
+        ),
+    );
+
+    registerTool(
+      'list_products',
+      {
+        description:
+          'List WhatsApp Business catalog products. Returns the product ids and the owner `wuid` that send_product needs.',
+        inputSchema: {
+          instanceName: z.string().min(1),
+          number: z.string().min(3).max(100).optional().describe('Catalog owner. Defaults to the instance itself.'),
+          limit: z.number().int().min(1).max(50).optional().describe('Products per page; up to 5 pages are returned.'),
+        },
+        annotations: readAnnotations,
+      },
+      async ({ instanceName, number, limit }, extra) =>
+        this.runTool('list_products', extra, 'evolution:read', () =>
+          this.readPaged(extra, instanceName, () =>
+            this.businessController.fetchCatalog({ instanceName }, { number, limit }),
+          ),
+        ),
+    );
+
+    registerTool(
+      'send_product',
+      {
+        description: 'Send a WhatsApp Business catalog product. Call list_products first for the ids.',
+        inputSchema: {
+          instanceName: z.string().min(1),
+          to: z.string().min(3).max(100),
+          productId: z.string().min(1).max(100),
+          businessOwnerJid: z
+            .string()
+            .regex(/^[0-9]+@s[.]whatsapp[.]net$/)
+            .describe('The `wuid` returned by list_products.'),
+          productImage: z.string().min(1).describe('HTTPS URL or base64 data URL.'),
+          title: z.string().max(255).optional(),
+          description: z.string().max(5000).optional(),
+          currencyCode: z.string().length(3).optional().describe('ISO 4217 code. Defaults to USD.'),
+          priceAmount1000: z.number().int().min(0).optional().describe('Price multiplied by 1000.'),
+          url: httpsUrl.optional(),
+          caption: z.string().max(1024).optional(),
+          idempotencyKey: z.string().min(8).max(200),
+        },
+        annotations: writeAnnotations,
+      },
+      async ({ instanceName, to, idempotencyKey, ...product }, extra) =>
+        this.runTool('send_product', extra, 'evolution:message', () =>
+          this.writeOnce(extra, instanceName, 'send_product', idempotencyKey, { to, ...product }, () =>
+            this.sendMessageController.sendProduct(
+              { instanceName },
+              { ...product, number: to, productImage: this.parseMedia(product.productImage).content },
+            ),
+          ),
+        ),
+    );
+
+    registerTool(
+      'send_buttons',
+      {
+        description:
+          'Send a message with buttons: up to 3 reply buttons, or up to 2 url/call/copy buttons. Reply buttons cannot be mixed with the others.',
+        inputSchema: {
+          instanceName: z.string().min(1),
+          to: z.string().min(3).max(100),
+          title: z.string().min(1).max(255),
+          description: z.string().max(4096).optional(),
+          footer: z.string().max(255).optional(),
+          imageUrl: httpsUrl.optional(),
+          buttons: z.array(button).min(1).max(3),
+          idempotencyKey: z.string().min(8).max(200),
+        },
+        annotations: writeAnnotations,
+      },
+      async ({ instanceName, to, title, description, footer, imageUrl, buttons, idempotencyKey }, extra) =>
+        this.runTool('send_buttons', extra, 'evolution:message', () =>
+          this.writeOnce(
+            extra,
+            instanceName,
+            'send_buttons',
+            idempotencyKey,
+            { to, title, description, footer, imageUrl, buttons },
+            () =>
+              this.sendMessageController.sendButtons(
+                { instanceName },
+                { number: to, title, description, footer, thumbnailUrl: imageUrl, buttons },
+              ),
+          ),
+        ),
+    );
+
+    registerTool(
+      'send_carousel',
+      {
+        description: 'Send 1 to 10 swipeable cards, each with text, an optional image and 1 to 3 buttons.',
+        inputSchema: {
+          instanceName: z.string().min(1),
+          to: z.string().min(3).max(100),
+          body: z.string().min(1).max(4096),
+          cards: z
+            .array(
+              z.object({
+                body: z.string().min(1).max(1024),
+                footer: z.string().max(255).optional(),
+                imageUrl: httpsUrl.optional(),
+                buttons: z.array(button).min(1).max(3),
+              }),
+            )
+            .min(1)
+            .max(10),
+          idempotencyKey: z.string().min(8).max(200),
+        },
+        annotations: writeAnnotations,
+      },
+      async ({ instanceName, to, body, cards, idempotencyKey }, extra) =>
+        this.runTool('send_carousel', extra, 'evolution:message', () =>
+          this.writeOnce(extra, instanceName, 'send_carousel', idempotencyKey, { to, body, cards }, () =>
+            this.sendMessageController.sendCarousel({ instanceName }, { number: to, body, cards }),
+          ),
+        ),
+    );
+
+    registerTool(
+      'vote_poll',
+      {
+        description:
+          'Vote in a stored poll, replacing any earlier vote. Take the message key from list_messages; an empty options list clears the vote.',
+        inputSchema: {
+          instanceName: z.string().min(1),
+          remoteJid: z.string().min(3),
+          messageId: z.string().min(1),
+          fromMe: z.boolean(),
+          options: z.array(z.string().min(1).max(255)).max(12).describe('Exact option texts of the poll.'),
+          idempotencyKey: z.string().min(8).max(200),
+        },
+        annotations: writeAnnotations,
+      },
+      async ({ instanceName, remoteJid, messageId, fromMe, options, idempotencyKey }, extra) =>
+        this.runTool('vote_poll', extra, 'evolution:message', () =>
+          this.writeOnce(
+            extra,
+            instanceName,
+            'vote_poll',
+            idempotencyKey,
+            { remoteJid, messageId, fromMe, options },
+            () =>
+              this.sendMessageController.sendPollVote(
+                { instanceName },
+                { key: { remoteJid, id: messageId, fromMe }, options },
+              ),
           ),
         ),
     );
@@ -532,14 +712,14 @@ export class McpService {
     if (current.count > limit) throw new Error('rate_limited');
   }
 
-  private validateMedia(media: string) {
-    if (/^https:\/\//i.test(media)) return;
-    if (/^data:[^;]+;base64,/i.test(media)) {
-      const encoded = media.slice(media.indexOf(',') + 1);
-      if (Buffer.byteLength(encoded, 'base64') > this.config.MAX_MEDIA_BYTES) throw new Error('media_too_large');
-      return;
-    }
-    throw new Error('media_must_be_https_url_or_base64');
+  // The send methods take a URL or bare base64, so the data URL prefix is removed here.
+  private parseMedia(media: string): { content: string; mimetype?: string } {
+    if (/^https:\/\//i.test(media)) return { content: media };
+    const [prefix, mimetype] = media.match(/^data:([^;,]+)[^,]*;base64,/i) ?? [];
+    if (!prefix) throw new Error('media_must_be_https_url_or_base64');
+    const content = media.slice(prefix.length);
+    if (Buffer.byteLength(content, 'base64') > this.config.MAX_MEDIA_BYTES) throw new Error('media_too_large');
+    return { content, mimetype };
   }
 
   private async runTool(
@@ -559,13 +739,13 @@ export class McpService {
       }
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     } catch (error) {
-      const errorCode = error instanceof Error ? error.message : 'operation_failed';
+      const { code, details } = describeError(error);
       if (typeof connectionId === 'string') {
-        await this.audit(connectionId, clientId, toolName, 'error', Date.now() - started, errorCode);
+        await this.audit(connectionId, clientId, toolName, 'error', Date.now() - started, code);
       }
       return {
         isError: true,
-        content: [{ type: 'text', text: JSON.stringify({ error: errorCode }) }],
+        content: [{ type: 'text', text: JSON.stringify({ error: code, details }) }],
       };
     }
   }
