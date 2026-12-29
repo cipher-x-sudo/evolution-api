@@ -18,7 +18,6 @@ export default defineConfig({
       { find: '@config', replacement: root('./src/config') },
       { find: '@exceptions', replacement: root('./src/exceptions') },
       { find: '@libs', replacement: root('./src/libs') },
-      { find: '@licensing', replacement: root('./src/licensing') },
       { find: '@utils', replacement: root('./src/utils') },
       { find: '@validate', replacement: root('./src/validate') },
     ],

@@ -1,5 +1,4 @@
 import { ChildProcess, execSync, spawn } from 'child_process';
-import { Client } from 'pg';
 
 import {
   API_PORT,
@@ -7,7 +6,6 @@ import {
   CORS_ALLOWED_ORIGIN,
   DATABASE_URI,
   GLOBAL_API_KEY,
-  LICENSE_API_KEY,
   REDIS_URI,
 } from './env';
 
@@ -60,19 +58,6 @@ export default async function setup() {
   const env = apiEnv();
 
   execSync('npm run db:deploy', { cwd: ROOT, env, stdio: 'inherit' });
-
-  const db = new Client({ connectionString: DATABASE_URI });
-  await db.connect();
-  try {
-    await db.query(
-      `INSERT INTO "RuntimeConfig" (key, value, "createdAt", "updatedAt")
-       VALUES ('api_key', $1, now(), now())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "updatedAt" = now()`,
-      [LICENSE_API_KEY],
-    );
-  } finally {
-    await db.end();
-  }
 
   // Runs the built bundle, as the production image does. `npm run build` must run first.
   const child = spawn(process.execPath, ['dist/main.js'], { cwd: ROOT, env, stdio: ['ignore', 'inherit', 'inherit'] });
