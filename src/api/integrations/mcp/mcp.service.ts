@@ -515,6 +515,74 @@ export class McpService {
     );
 
     registerTool(
+      'send_list',
+      {
+        description:
+          'Send a menu: a button that opens a list of up to 10 options. The reply carries the chosen rowId. For 2 or 3 options prefer send_buttons.',
+        inputSchema: {
+          instanceName: z.string().min(1),
+          to: z.string().min(3).max(100),
+          title: z.string().min(1).max(255),
+          description: z.string().min(1).max(4096),
+          footerText: z.string().max(255).optional(),
+          buttonText: z.string().min(1).max(20).describe('Label of the button that opens the list.'),
+          sections: z
+            .array(
+              z.object({
+                title: z.string().min(1).max(100),
+                rows: z
+                  .array(
+                    z.object({
+                      title: z.string().min(1).max(100),
+                      description: z.string().max(255).optional(),
+                      rowId: z.string().min(1).max(200),
+                    }),
+                  )
+                  .min(1)
+                  .max(10),
+              }),
+            )
+            .min(1)
+            .max(10)
+            .superRefine((sections, ctx) => {
+              const ids = sections.flatMap(({ rows }) => rows.map(({ rowId }) => rowId));
+              if (ids.length > 10)
+                ctx.addIssue({ code: 'custom', message: 'at most 10 rows in all sections together' });
+              if (new Set(ids).size !== ids.length) ctx.addIssue({ code: 'custom', message: 'rowId must be unique' });
+            })
+            .describe('At most 10 rows in all sections together, each with a unique rowId.'),
+          idempotencyKey: z.string().min(8).max(200),
+        },
+        annotations: writeAnnotations,
+      },
+      async ({ instanceName, to, idempotencyKey, ...list }, extra) =>
+        this.runTool('send_list', extra, 'evolution:message', () =>
+          this.writeOnce(extra, instanceName, 'send_list', idempotencyKey, { to, ...list }, () =>
+            this.sendMessageController.sendList({ instanceName }, { number: to, ...list }),
+          ),
+        ),
+    );
+
+    registerTool(
+      'get_poll_results',
+      {
+        description: 'Count the votes of a stored poll and list who voted for each option.',
+        inputSchema: {
+          instanceName: z.string().min(1),
+          remoteJid: z.string().min(3),
+          messageId: z.string().min(1).describe('Id of the poll message, from send_poll or list_messages.'),
+        },
+        annotations: readAnnotations,
+      },
+      async ({ instanceName, remoteJid, messageId }, extra) =>
+        this.runTool('get_poll_results', extra, 'evolution:read', () =>
+          this.readPaged(extra, instanceName, () =>
+            this.chatController.decryptPollVote({ instanceName }, { message: { key: { id: messageId } }, remoteJid }),
+          ),
+        ),
+    );
+
+    registerTool(
       'set_presence',
       {
         description: 'Set online, offline, composing, recording, or paused presence.',

@@ -6523,6 +6523,13 @@ export class BaileysStartupService extends ChannelStartupService {
     };
   }
 
+  private pollVoterJid(key: any): string {
+    if (key.fromMe) return jidNormalizedUser(this.instance.wuid);
+    const jids = isJidGroup(key.remoteJid) ? [key.participantAlt, key.participant] : [key.remoteJidAlt, key.remoteJid];
+    const known = jids.filter(Boolean);
+    return jidNormalizedUser(known.find((jid) => jid.endsWith('@s.whatsapp.net')) ?? known[0]);
+  }
+
   public async baileysDecryptPollVote(pollCreationMessageKey: proto.IMessageKey) {
     try {
       this.logger.verbose('Starting poll vote decryption process');
@@ -6587,10 +6594,8 @@ export class BaileysStartupService extends ChannelStartupService {
         const creationKey = pollUpdate.pollCreationMessageKey;
         if (!creationKey) return false;
 
-        return (
-          creationKey.id === pollCreationMessageKey.id &&
-          jidNormalizedUser(creationKey.remoteJid || '') === jidNormalizedUser(pollCreationMessageKey.remoteJid || '')
-        );
+        // The same chat can be keyed by its phone number or by its LID, so only the poll id is compared.
+        return creationKey.id === pollCreationMessageKey.id;
       });
 
       this.logger.verbose(`Filtered to ${pollUpdateMessages.length} matching poll update messages`);
@@ -6628,55 +6633,31 @@ export class BaileysStartupService extends ChannelStartupService {
 
         const uniqueVoters = [...new Set(voterCandidates.map((id) => jidNormalizedUser(id)))];
 
-        let selectedOptionNames: string[] = [];
-        let successfulVoterJid: string | undefined;
+        let selectedOptionNames: string[];
 
-        // Verificar se o voto já está descriptografado
-        if (pollVote.selectedOptions && Array.isArray(pollVote.selectedOptions)) {
-          const selectedOptions = pollVote.selectedOptions;
-          this.logger.verbose('Vote already has selectedOptions, checking format');
-
-          // Verificar se são strings (já descriptografado) ou buffers (precisa descriptografar)
-          if (selectedOptions.length > 0 && typeof selectedOptions[0] === 'string') {
-            // Já está descriptografado como nomes de opções
-            selectedOptionNames = selectedOptions;
-            successfulVoterJid = uniqueVoters[0];
-            this.logger.verbose(
-              `Using already decrypted vote: voter=${successfulVoterJid}, options=${selectedOptionNames.join(',')}`,
-            );
-          } else {
-            // Está como hash, precisa converter para nomes
-            selectedOptionNames = pollOptions
-              .filter((option: any) => {
-                const hash = createHash('sha256').update(option.optionName).digest();
-                return selectedOptions.some((selected: any) => {
-                  if (Buffer.isBuffer(selected)) {
-                    return Buffer.compare(selected, hash) === 0;
-                  }
-                  return false;
-                });
-              })
-              .map((option: any) => option.optionName);
-            successfulVoterJid = uniqueVoters[0];
-          }
-        } else if (pollVote.encPayload && pollEncKey) {
-          // Tentar descriptografar
+        if (typeof pollVote.selectedOptions?.[0] === 'string') {
+          // Já está descriptografado como nomes de opções
+          selectedOptionNames = pollVote.selectedOptions;
+        } else if (pollVote.encPayload) {
+          // An empty list is stored both for a removed vote and for a failed decryption, so it is decrypted again.
           let decryptedVote: any = null;
+          // Stored messages keep these bytes as base64 text.
+          const encryptedVote = {
+            encPayload: Buffer.from(pollVote.encPayload, 'base64'),
+            encIv: Buffer.from(pollVote.encIv, 'base64'),
+          };
 
           for (const creator of uniqueCreators) {
             for (const voter of uniqueVoters) {
               try {
-                decryptedVote = decryptPollVote(pollVote, {
+                decryptedVote = decryptPollVote(encryptedVote, {
                   pollCreatorJid: creator,
                   pollMsgId: pollCreationMessage.key.id,
                   pollEncKey,
                   voterJid: voter,
                 } as any);
 
-                if (decryptedVote) {
-                  successfulVoterJid = voter;
-                  break;
-                }
+                if (decryptedVote) break;
               } catch {
                 // Continue tentando outras combinações
               }
@@ -6684,44 +6665,32 @@ export class BaileysStartupService extends ChannelStartupService {
             if (decryptedVote) break;
           }
 
-          if (decryptedVote && decryptedVote.selectedOptions) {
-            // Converter hashes para nomes de opções
-            selectedOptionNames = pollOptions
-              .filter((option: any) => {
-                const hash = createHash('sha256').update(option.optionName).digest();
-                return decryptedVote.selectedOptions.some((selected: any) => {
-                  if (Buffer.isBuffer(selected)) {
-                    return Buffer.compare(selected, hash) === 0;
-                  }
-                  return false;
-                });
-              })
-              .map((option: any) => option.optionName);
-
-            this.logger.verbose(
-              `Successfully decrypted vote for voter: ${successfulVoterJid}, creator: ${uniqueCreators[0]}`,
-            );
-          } else {
+          if (!decryptedVote) {
             this.logger.warn(`Failed to decrypt vote. Last error: Could not decrypt with any combination`);
             continue;
           }
+
+          selectedOptionNames = pollOptions
+            .filter((option: any) => {
+              const hash = createHash('sha256').update(option.optionName).digest();
+              return (decryptedVote.selectedOptions || []).some((selected: any) => hash.equals(selected));
+            })
+            .map((option: any) => option.optionName);
         } else {
           this.logger.warn('Vote has no encPayload and no selectedOptions, skipping');
           continue;
         }
 
-        if (selectedOptionNames.length > 0 && successfulVoterJid) {
-          const normalizedVoterJid = jidNormalizedUser(successfulVoterJid);
-          const existingVote = votesByUser.get(normalizedVoterJid);
+        const voterJid = this.pollVoterJid(key);
+        const existingVote = votesByUser.get(voterJid);
 
-          // Manter apenas o voto mais recente de cada usuário
-          if (!existingVote || pollUpdateMsg.messageTimestamp > existingVote.timestamp) {
-            votesByUser.set(normalizedVoterJid, {
-              timestamp: pollUpdateMsg.messageTimestamp,
-              selectedOptions: selectedOptionNames,
-              voterJid: successfulVoterJid,
-            });
-          }
+        // Manter apenas o voto mais recente de cada usuário
+        if (!existingVote || pollUpdateMsg.messageTimestamp > existingVote.timestamp) {
+          votesByUser.set(voterJid, {
+            timestamp: pollUpdateMsg.messageTimestamp,
+            selectedOptions: selectedOptionNames,
+            voterJid,
+          });
         }
       }
 
@@ -6755,7 +6724,7 @@ export class BaileysStartupService extends ChannelStartupService {
         'Enquete sem nome';
 
       // Calcular total de votos únicos
-      const totalVotes = votesByUser.size;
+      const totalVotes = [...votesByUser.values()].filter((vote) => vote.selectedOptions.length > 0).length;
 
       return {
         poll: {
@@ -6765,6 +6734,7 @@ export class BaileysStartupService extends ChannelStartupService {
         },
       };
     } catch (error) {
+      if (error?.status) throw error;
       this.logger.error(`Error decrypting poll votes: ${error}`);
       throw new InternalServerErrorException('Error decrypting poll votes', error.toString());
     }

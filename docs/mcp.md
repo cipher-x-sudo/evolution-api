@@ -53,6 +53,7 @@ Read tools:
 - `list_groups`
 - `get_group`
 - `list_products`
+- `get_poll_results`
 
 Write tools:
 
@@ -62,6 +63,7 @@ Write tools:
 - `send_poll`
 - `vote_poll`
 - `send_buttons`
+- `send_list`
 - `send_carousel`
 - `send_product`
 - `set_presence`
