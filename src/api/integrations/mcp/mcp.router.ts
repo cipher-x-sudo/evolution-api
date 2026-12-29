@@ -1,7 +1,5 @@
-import 'express-async-errors';
-
 import { authGuard } from '@api/guards/auth.guard';
-import { McpService } from '@api/integrations/mcp/mcp.service';
+import { mcpService } from '@api/server.module';
 import { Request, Response, Router } from 'express';
 
 type OAuthRequest = {
@@ -40,7 +38,7 @@ const errorMessage = (error: any) => error?.message || error?.error || 'Request 
 export class McpRouter {
   public readonly router: Router;
 
-  constructor(private readonly mcpService: McpService) {
+  constructor() {
     this.router = Router();
 
     this.router.get('/.well-known/oauth-authorization-server', this.metadata);
@@ -60,7 +58,7 @@ export class McpRouter {
   }
 
   private readonly hostEnabled = (req: Request, res: Response) => {
-    if (!this.mcpService.isEnabled() || !this.mcpService.isPublicHost(req)) {
+    if (!mcpService.isEnabled() || !mcpService.isPublicHost(req)) {
       res.status(404).json({ error: 'Not found' });
       return false;
     }
@@ -68,7 +66,7 @@ export class McpRouter {
   };
 
   private readonly enabled = (res: Response) => {
-    if (!this.mcpService.isEnabled()) {
+    if (!mcpService.isEnabled()) {
       res.status(404).json({ error: 'Not found' });
       return false;
     }
@@ -77,19 +75,19 @@ export class McpRouter {
 
   private readonly metadata = (req: Request, res: Response) => {
     if (!this.hostEnabled(req, res)) return;
-    res.json(this.mcpService.auth.metadata());
+    res.json(mcpService.auth.metadata());
   };
 
   private readonly protectedResourceMetadata = (req: Request, res: Response) => {
     if (!this.hostEnabled(req, res)) return;
-    res.json(this.mcpService.auth.protectedResourceMetadata());
+    res.json(mcpService.auth.protectedResourceMetadata());
   };
 
   private readonly registerClient = async (req: Request, res: Response) => {
     if (!this.hostEnabled(req, res)) return;
 
     try {
-      const result = await this.mcpService.auth.registerClient(req.body || {});
+      const result = await mcpService.auth.registerClient(req.body || {});
       res.status(201).json(result);
     } catch (error) {
       res.status(errorStatus(error)).json({ error: errorMessage(error) });
@@ -114,7 +112,7 @@ export class McpRouter {
     const scopes = asList(input.scopes).length > 0 ? asList(input.scopes) : authorizationInput.scope;
     if (req.method === 'GET' && !req.get('x-admin-api-key') && !req.get('apikey')) {
       try {
-        await this.mcpService.auth.validateAuthorization(authorizationInput);
+        await mcpService.auth.validateAuthorization(authorizationInput);
         res.type('html').send(`<!doctype html>
 <html lang="en">
   <head><meta charset="utf-8"><title>Authorize Evolution MCP</title></head>
@@ -159,12 +157,7 @@ export class McpRouter {
       '';
 
     try {
-      const result = await this.mcpService.auth.approveAuthorization(
-        authorizationInput,
-        instanceNames,
-        scopes,
-        adminApiKey,
-      );
+      const result = await mcpService.auth.approveAuthorization(authorizationInput, instanceNames, scopes, adminApiKey);
       const redirect = new URL(authorizationInput.redirectUri);
       redirect.searchParams.set('code', result.code);
       if (result.state) redirect.searchParams.set('state', result.state);
@@ -181,7 +174,7 @@ export class McpRouter {
     try {
       const clientId = asString(body.client_id) || '';
       if (body.grant_type === 'authorization_code') {
-        const result = await this.mcpService.auth.exchangeAuthorizationCode(
+        const result = await mcpService.auth.exchangeAuthorizationCode(
           asString(body.code) || '',
           clientId,
           asString(body.redirect_uri) || '',
@@ -194,11 +187,7 @@ export class McpRouter {
 
       if (body.grant_type === 'refresh_token') {
         res.json(
-          await this.mcpService.auth.refresh(
-            asString(body.refresh_token) || '',
-            clientId,
-            asString(body.client_secret),
-          ),
+          await mcpService.auth.refresh(asString(body.refresh_token) || '', clientId, asString(body.client_secret)),
         );
         return;
       }
@@ -218,7 +207,7 @@ export class McpRouter {
         res.status(400).json({ error: 'token is required' });
         return;
       }
-      await this.mcpService.auth.revoke(token);
+      await mcpService.auth.revoke(token);
       res.status(200).json({ revoked: true });
     } catch (error) {
       res.status(errorStatus(error)).json({ error: errorMessage(error) });
@@ -227,12 +216,12 @@ export class McpRouter {
 
   private readonly adminInstances = async (req: Request, res: Response) => {
     if (!this.enabled(res)) return;
-    res.json(await this.mcpService.auth.adminInstances());
+    res.json(await mcpService.auth.adminInstances());
   };
 
   private readonly adminConnections = async (req: Request, res: Response) => {
     if (!this.enabled(res)) return;
-    const connections = await this.mcpService.auth.adminConnections();
+    const connections = await mcpService.auth.adminConnections();
     res.json(
       connections.map(({ client, ...connection }) => ({
         ...connection,
@@ -248,13 +237,13 @@ export class McpRouter {
     );
   };
 
-  private readonly adminUpdateConnection = async (req: Request, res: Response) => {
+  private readonly adminUpdateConnection = async (req: Request<{ id: string }>, res: Response) => {
     if (!this.enabled(res)) return;
 
     try {
       const body = req.body || {};
       res.json(
-        await this.mcpService.auth.adminUpdateConnection(req.params.id, {
+        await mcpService.auth.adminUpdateConnection(req.params.id, {
           scopes: Array.isArray(body.scopes) ? body.scopes : undefined,
           instanceNames: Array.isArray(body.instanceNames) ? body.instanceNames : undefined,
           status: asString(body.status),
@@ -265,17 +254,17 @@ export class McpRouter {
     }
   };
 
-  private readonly adminRevokeConnection = async (req: Request, res: Response) => {
+  private readonly adminRevokeConnection = async (req: Request<{ id: string }>, res: Response) => {
     if (!this.enabled(res)) return;
 
     try {
-      res.json(await this.mcpService.auth.adminRevokeConnection(req.params.id));
+      res.json(await mcpService.auth.adminRevokeConnection(req.params.id));
     } catch (error) {
       res.status(errorStatus(error)).json({ error: errorMessage(error) });
     }
   };
 
   private readonly mcp = async (req: Request, res: Response) => {
-    await this.mcpService.handleMcp(req, res);
+    await mcpService.handleMcp(req, res);
   };
 }

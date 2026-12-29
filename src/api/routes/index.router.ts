@@ -6,7 +6,7 @@ import { ChatbotRouter } from '@api/integrations/chatbot/chatbot.router';
 import { EventRouter } from '@api/integrations/event/event.router';
 import { McpRouter } from '@api/integrations/mcp/mcp.router';
 import { StorageRouter } from '@api/integrations/storage/storage.router';
-import { mcpService, waMonitor } from '@api/server.module';
+import { waMonitor } from '@api/server.module';
 import { configService, Database, Facebook } from '@config/env.config';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
 import { NextFunction, Request, Response, Router } from 'express';
@@ -163,8 +163,10 @@ if (metricsConfig.ENABLED) {
 
 if (!serverConfig.DISABLE_MANAGER) router.use('/manager', new ViewsRouter().router);
 
-router.get('/assets/*', (req, res) => {
-  const fileName = req.params[0];
+router.get('/assets/*splat', (req, res) => {
+  // Express 5 (path-to-regexp v8): wildcard nomeado captura segmentos como array
+  const splat = req.params.splat as unknown as string | string[] | undefined;
+  const fileName = Array.isArray(splat) ? splat.join('/') : (splat ?? '');
 
   // Security: Reject paths containing traversal patterns
   if (!fileName || fileName.includes('..') || fileName.includes('\\') || path.isAbsolute(fileName)) {
@@ -215,7 +217,7 @@ router
       facebookUserToken: facebookConfig.USER_TOKEN,
     });
   })
-  .use('', new McpRouter(mcpService).router)
+  .use('', new McpRouter().router)
   .use('/instance', new InstanceRouter(configService, ...guards).router)
   .use('/message', new MessageRouter(...guards).router)
   .use('/call', new CallRouter(...guards).router)

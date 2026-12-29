@@ -89,7 +89,7 @@ export class McpService {
 
   private createServer(authInfo: AuthInfo) {
     const server: any = new McpServer(
-      { name: 'Evolution API MCP', version: '2.3.8' },
+      { name: 'Evolution API MCP', version: '2.4.0' },
       {
         instructions:
           'Use list_instances first. Every other tool requires an explicit instanceName. Do not retry a send without reusing the same idempotencyKey.',
